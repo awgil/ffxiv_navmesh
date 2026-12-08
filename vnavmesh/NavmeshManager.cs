@@ -38,6 +38,16 @@ public sealed class NavmeshManager : IDisposable
 
 	private DirectoryInfo _cacheDir;
 
+	// automatic retry when a load task fails (otherwise navmesh would stay unloaded until the next zone change)
+	private static readonly TimeSpan LoadRetryDelay = TimeSpan.FromSeconds(10);
+	private const int MaxLoadRetries = 3;
+	private DateTime? _loadFailedAt;
+	private int _loadFailures;
+
+	// cross-process build lock: when several game clients share the cache dir, only one builds a given mesh, others wait and load the cache
+	private static readonly TimeSpan BuildLockTimeout = TimeSpan.FromMinutes(15);
+	private static readonly TimeSpan BuildLockPollInterval = TimeSpan.FromMilliseconds(500);
+
 	public unsafe NavmeshManager(DirectoryInfo cacheDir)
 	{
 		_cacheDir = cacheDir;
@@ -67,57 +77,87 @@ public sealed class NavmeshManager : IDisposable
 			}
 			Log($"Starting transition from '{CurrentKey}' to '{curKey}'");
 			CurrentKey = curKey;
+			_loadFailures = 0;
 			Reload(true);
 			// mesh load is now in progress
+		}
+		else if (_loadFailedAt is { } failedAt && CurrentKey.Length > 0 && Navmesh == null && _loadTaskProgress < 0 && DateTime.Now - failedAt >= LoadRetryDelay)
+		{
+			if (_loadFailures <= MaxLoadRetries)
+			{
+				LogInfo($"Previous load of '{CurrentKey}' failed, retrying (attempt {_loadFailures}/{MaxLoadRetries})");
+				Reload(true);
+			}
+			else
+			{
+				Service.Log.Error($"[NavmeshManager] Giving up loading '{CurrentKey}' after {_loadFailures} failures; use /vnav reload to try again");
+				_loadFailedAt = null;
+			}
 		}
 	}
 
 	public bool Reload(bool allowLoadFromCache)
 	{
 		ClearState();
+		_loadFailedAt = null;
 		if (CurrentKey.Length > 0)
 		{
 			var cts = _currentCTS = new();
 			ExecuteWhenIdle(async cancel =>
 			{
-				_loadTaskProgress = 0;
-
-				using var resetLoadProgress = new OnDispose(() => _loadTaskProgress = -1);
-
-				var waitStart = DateTime.Now;
-
-				while (InCutscene)
+				try
 				{
-					if ((DateTime.Now - waitStart).TotalSeconds >= 5)
-					{
-						waitStart = DateTime.Now;
-						Log("waiting for cutscene");
-					}
-					await Service.Framework.DelayTicks(1, cancel);
+					await LoadNavmesh(allowLoadFromCache, cancel);
 				}
-
-				var (cacheKey, scene) = await Service.Framework.Run(() =>
+				catch (Exception ex) when (ex is not OperationCanceledException)
 				{
-					var scene = new SceneDefinition();
-					scene.FillFromActiveLayout();
-					var cacheKey = GetCacheKey(scene);
-					return (cacheKey, scene);
-				}, cancel);
-
-				Log($"Kicking off build for '{cacheKey}' (reload={allowLoadFromCache})");
-				var navmesh = await Task.Run(() => BuildNavmesh(scene, cacheKey, allowLoadFromCache, cancel), cancel);
-				Log($"Mesh loaded: '{cacheKey}'");
-				Navmesh = navmesh;
-				Query = new(Navmesh);
-
-				var ff = await FloodFill.GetAsync();
-				if (ff.TryLookup(scene.TerritoryID, out var points))
-					Prune(points);
-
-				OnNavmeshChanged?.Invoke(Navmesh, Query);
+					// remember failure, Update() will schedule a retry
+					++_loadFailures;
+					_loadFailedAt = DateTime.Now;
+					throw;
+				}
 			}, cts.Token);
 		}
 		return true;
+	}
+
+	private async Task LoadNavmesh(bool allowLoadFromCache, CancellationToken cancel)
+	{
+		_loadTaskProgress = 0;
+
+		using var resetLoadProgress = new OnDispose(() => _loadTaskProgress = -1);
+
+		var waitStart = DateTime.Now;
+
+		while (InCutscene)
+		{
+			if ((DateTime.Now - waitStart).TotalSeconds >= 5)
+			{
+				waitStart = DateTime.Now;
+				Log("waiting for cutscene");
+			}
+			await Service.Framework.DelayTicks(1, cancel);
+		}
+
+		var (cacheKey, scene) = await Service.Framework.Run(() =>
+		{
+			var scene = new SceneDefinition();
+			scene.FillFromActiveLayout();
+			var cacheKey = GetCacheKey(scene);
+			return (cacheKey, scene);
+		}, cancel);
+
+		Log($"Kicking off build for '{cacheKey}' (reload={allowLoadFromCache})");
+		var navmesh = await Task.Run(() => BuildNavmesh(scene, cacheKey, allowLoadFromCache, cancel), cancel);
+		Log($"Mesh loaded: '{cacheKey}'");
+		Navmesh = navmesh;
+		Query = new(Navmesh);
+
+		var ff = await FloodFill.GetAsync();
+		if (ff.TryLookup(scene.TerritoryID, out var points))
+			Prune(points);
+
+		OnNavmeshChanged?.Invoke(Navmesh, Query);
 	}
 
 	internal void ReplaceMesh(Navmesh mesh)
@@ -307,25 +347,17 @@ public sealed class NavmeshManager : IDisposable
 
 		// try reading from cache
 		var cache = new FileInfo($"{_cacheDir.FullName}/{cacheKey}.navmesh");
-		if (allowLoadFromCache && cache.Exists)
-		{
-			try
-			{
-				Log($"Loading cache: {cache.FullName}");
-				using var stream = cache.OpenRead();
-				using var reader = new BinaryReader(stream);
-				var mesh = Navmesh.Deserialize(reader, customization.Version);
-				customization.CustomizeMesh(mesh, layers);
-				return mesh;
-			}
-			catch (Exception ex)
-			{
-				Log($"Failed to load cache: {ex}");
-			}
-		}
+		if (allowLoadFromCache && TryLoadCache(cache, customization, layers) is { } cached)
+			return cached;
 		cancel.ThrowIfCancellationRequested();
 
-		// cache doesn't exist or can't be used for whatever reason - build navmesh from scratch
+		// cache is missing or unusable; make sure no other game client is building the same mesh right now
+		using var buildLock = AcquireBuildLock(cache, cancel);
+		if (allowLoadFromCache && TryLoadCache(cache, customization, layers) is { } builtByOther)
+			return builtByOther; // another client finished the build while we were waiting
+		cancel.ThrowIfCancellationRequested();
+
+		// build navmesh from scratch
 		var builder = new NavmeshBuilder(scene, customization);
 		var deltaProgress = 0.99f / (builder.NumTilesX * builder.NumTilesZ);
 		builder.BuildTiles(() =>
@@ -334,16 +366,92 @@ public sealed class NavmeshManager : IDisposable
 			cancel.ThrowIfCancellationRequested();
 		});
 
-		// write results to cache
-		{
-			Service.Log.Debug($"Writing cache: {cache.FullName}");
-			using var stream = cache.Open(FileMode.Create, FileAccess.Write, FileShare.None);
-			using var writer = new BinaryWriter(stream);
-			builder.Navmesh.Serialize(writer);
-		}
+		WriteCache(cache, builder.Navmesh);
 		customization.CustomizeMesh(builder.Navmesh, layers);
-		deltaProgress += 0.01f;
 		return builder.Navmesh;
+	}
+
+	private static Navmesh? TryLoadCache(FileInfo cache, NavmeshCustomization customization, List<uint> layers)
+	{
+		cache.Refresh();
+		if (!cache.Exists)
+			return null;
+		try
+		{
+			Log($"Loading cache: {cache.FullName}");
+			// allow delete sharing, so that a concurrent rebuild in another client can atomically replace the file
+			using var stream = new FileStream(cache.FullName, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+			using var reader = new BinaryReader(stream);
+			var mesh = Navmesh.Deserialize(reader, customization.Version);
+			customization.CustomizeMesh(mesh, layers);
+			return mesh;
+		}
+		catch (Exception ex)
+		{
+			Log($"Failed to load cache: {ex}");
+			return null;
+		}
+	}
+
+	// write to a temporary file, then atomically move it into place, so that other clients never see a partially written cache
+	private static void WriteCache(FileInfo cache, Navmesh navmesh)
+	{
+		var tmp = $"{cache.FullName}.{Environment.ProcessId}.tmp";
+		try
+		{
+			Log($"Writing cache: {cache.FullName}");
+			using (var stream = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+			using (var writer = new BinaryWriter(stream))
+				navmesh.Serialize(writer);
+			File.Move(tmp, cache.FullName, true);
+		}
+		catch (Exception ex)
+		{
+			// failing to write cache is not fatal - mesh is already built and can be used
+			Service.Log.Warning($"[NavmeshManager] Failed to write cache {cache.FullName}: {ex}");
+			try { File.Delete(tmp); } catch { }
+		}
+	}
+
+	// cross-process lock: an exclusively opened lock file next to the cache; the OS releases it automatically if the owning process dies
+	// returns null if lock could not be acquired (timeout or unexpected error) - in that case caller just builds without lock
+	private static FileStream? AcquireBuildLock(FileInfo cache, CancellationToken cancel)
+	{
+		var lockPath = cache.FullName + ".lock";
+		var waitStart = DateTime.Now;
+		var lastLog = DateTime.MinValue;
+		while (true)
+		{
+			try
+			{
+				var lockFile = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose);
+				if (DateTime.Now - waitStart > BuildLockPollInterval)
+					LogInfo($"Acquired build lock after waiting {(DateTime.Now - waitStart).TotalSeconds:f0}s: {lockPath}");
+				return lockFile;
+			}
+			catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+			{
+				// sharing violation (another client holds the lock) or access denied (lock file is being deleted by previous owner)
+			}
+			catch (Exception ex)
+			{
+				Service.Log.Warning($"[NavmeshManager] Failed to acquire build lock {lockPath}, building without it: {ex}");
+				return null;
+			}
+
+			if (DateTime.Now - waitStart > BuildLockTimeout)
+			{
+				Service.Log.Warning($"[NavmeshManager] Timed out waiting for build lock {lockPath}, building without it");
+				return null;
+			}
+			if (DateTime.Now - lastLog >= TimeSpan.FromSeconds(5))
+			{
+				lastLog = DateTime.Now;
+				LogInfo($"Waiting for another client to finish building '{cache.Name}'");
+			}
+			cancel.WaitHandle.WaitOne(BuildLockPollInterval);
+			cancel.ThrowIfCancellationRequested();
+		}
 	}
 
 	private void ExecuteWhenIdle(Action task, CancellationToken token)

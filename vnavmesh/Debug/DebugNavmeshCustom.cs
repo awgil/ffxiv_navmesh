@@ -126,7 +126,7 @@ class DebugNavmeshCustom : IDisposable
 				_intermediates = new(_builder.NumTilesX, _builder.NumTilesZ);
 				if (includeTiles)
 				{
-					foreach (var result in _builder.BuildTiles())
+					foreach (var result in _builder.BuildTiles(keepIntermediates: true))
 						_intermediates.Tiles[result.tileX, result.tileZ] = result;
 
 					//int x = 9, z = 15;

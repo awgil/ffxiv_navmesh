@@ -25,6 +25,7 @@ public class Config
     public bool RetryOnStuck = true;
     public float RandomnessMultiplier = 1f;
     public int BuildMaxCores = 1;
+    public bool CollectAfterBuild = true;
 
     private static readonly int realMaxCores = Environment.ProcessorCount;
 
@@ -61,6 +62,9 @@ public class Config
         if (ImGui.SliderInt("Max cores used during mesh build", ref BuildMaxCores, -8, realMaxCores))
             NotifyModified();
         ImGuiComponents.HelpMarker("0 = use all available; positive number = use that many cores; negative number = leave that many cores idle");
+        if (ImGui.Checkbox("Free memory after mesh build", ref CollectAfterBuild))
+            NotifyModified();
+        ImGuiComponents.HelpMarker("Building a mesh from scratch leaves a lot of garbage behind. This returns it to the system right away, at the cost of a short freeze. Not used when the mesh is loaded from cache.");
 
         if (StopOnStuck)
         {

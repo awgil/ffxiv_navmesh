@@ -10,6 +10,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -326,13 +327,25 @@ public sealed class NavmeshManager : IDisposable
 		cancel.ThrowIfCancellationRequested();
 
 		// cache doesn't exist or can't be used for whatever reason - build navmesh from scratch
+		try
+		{
+			return BuildNavmeshFromScratch(scene, customization, layers, cache, cancel);
+		}
+		finally
+		{
+			// a cancelled or failed build leaves garbage behind too
+			if (Service.Config.CollectAfterBuild)
+				CollectBuildGarbage();
+		}
+	}
+
+	// not inlined, so that the builder and everything it references is unreachable by the time we collect garbage
+	[MethodImpl(MethodImplOptions.NoInlining)]
+	private Navmesh BuildNavmeshFromScratch(SceneDefinition scene, NavmeshCustomization customization, List<uint> layers, FileInfo cache, CancellationToken cancel)
+	{
 		var builder = new NavmeshBuilder(scene, customization);
 		var deltaProgress = 0.99f / (builder.NumTilesX * builder.NumTilesZ);
-		builder.BuildTiles(() =>
-		{
-			_loadTaskProgress += deltaProgress;
-			cancel.ThrowIfCancellationRequested();
-		});
+		builder.BuildTiles(() => _loadTaskProgress += deltaProgress, cancel: cancel);
 
 		// write results to cache
 		{
@@ -344,6 +357,16 @@ public sealed class NavmeshManager : IDisposable
 		customization.CustomizeMesh(builder.Navmesh, layers);
 		deltaProgress += 0.01f;
 		return builder.Navmesh;
+	}
+
+	// most of the garbage is in the large object heap, which is only cleaned by a full collection - and that might not happen for hours
+	// aggressive mode is needed to actually return the memory to the OS
+	private static void CollectBuildGarbage()
+	{
+		var before = GC.GetTotalMemory(false);
+		var timer = Timer.Create();
+		GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, true, true);
+		LogInfo($"Freed memory after build: {before >> 20} -> {GC.GetTotalMemory(false) >> 20} MB in {timer.Value().TotalMilliseconds:f0}ms");
 	}
 
 	private void ExecuteWhenIdle(Action task, CancellationToken token)

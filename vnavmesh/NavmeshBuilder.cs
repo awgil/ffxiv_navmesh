@@ -5,7 +5,9 @@ using DotRecast.Detour.Extras.Jumplink;
 using DotRecast.Recast;
 using Navmesh.NavVolume;
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Linq;
 using System.Numerics;
 using System.Threading;
 using System.Threading.Tasks;
@@ -90,11 +92,12 @@ public class NavmeshBuilder
         }
     }
 
-    // TODO this is kinda more complicated than it needs to be because we're trying to maintain tile order in the output mesh
-    public List<RcBuilderResult> BuildTiles(Action? onTileFinished = null)
+    // builds all tiles concurrently, then merges them in a fixed order, so that the output does not depend on scheduling
+    // the intermediates (heightfields etc) are huge, so unless they are explicitly requested, each worker drops them as soon as its tile is done;
+    // this limits the number of live sets to the number of threads, rather than to the number of tiles
+    // on cancellation no new tiles are started; this function throws only after all running workers have stopped
+    public List<RcBuilderResult> BuildTiles(Action? onTileFinished = null, bool keepIntermediates = false, CancellationToken cancel = default)
     {
-        var tasks = new List<Task<(DtMeshData?, VoxelMap?, RcBuilderResult)>>();
-
         int threadCount;
 
         var maxThreads = Environment.ProcessorCount;
@@ -105,53 +108,39 @@ public class NavmeshBuilder
             threadCount = wantedThreads;
         threadCount = Math.Clamp(threadCount, 1, maxThreads);
 
-        var sem = new SemaphoreSlim(threadCount, threadCount);
+        var tiles = new (DtMeshData? mesh, VoxelMap? volume, RcBuilderResult? intermediates)[NumTilesX * NumTilesZ];
 
-        for (var z = 0; z < NumTilesZ; z++)
+        // tile costs vary a lot, so hand them out one by one instead of in chunks
+        var indices = Partitioner.Create(Enumerable.Range(0, tiles.Length), EnumerablePartitionerOptions.NoBuffering);
+        var options = new ParallelOptions() { MaxDegreeOfParallelism = threadCount, CancellationToken = cancel };
+        Parallel.ForEach(indices, options, i =>
         {
-            for (var x = 0; x < NumTilesX; x++)
+            var x = i % NumTilesX;
+            var z = i / NumTilesX;
+            var (mesh, vox, intermediates) = BuildTile(x, z, cancel);
+
+            VoxelMap? volume = null;
+            if (vox != null)
             {
-                var z0 = z;
-                var x0 = x;
-                tasks.Add(Task.Run(async () =>
-                {
-                    await sem.WaitAsync();
-                    try
-                    {
-                        var (tile, vox, rc) = BuildTile(x0, z0);
-
-                        VoxelMap? thisVolume = null;
-                        if (vox != null)
-                        {
-                            thisVolume = new VoxelMap(BoundsMin, BoundsMax, Settings.NumTiles);
-                            thisVolume.Build(vox, x0, z0);
-                        }
-
-                        onTileFinished?.Invoke();
-                        return (tile, thisVolume, rc);
-                    }
-                    finally
-                    {
-                        sem.Release();
-                    }
-                }));
+                volume = new VoxelMap(BoundsMin, BoundsMax, Settings.NumTiles);
+                volume.Build(vox, x, z);
             }
-        }
+
+            tiles[i] = (mesh, volume, keepIntermediates ? intermediates : null);
+            onTileFinished?.Invoke();
+        });
 
         var results = new List<RcBuilderResult>();
-
-        foreach (var t in tasks)
+        for (var i = 0; i < tiles.Length; ++i)
         {
-            t.Wait();
-            var (tile, vox, result) = t.Result;
-            if (tile != null)
-                Navmesh.Mesh.AddTile(tile, 0, 0);
-            if (Navmesh.Volume != null && vox != null)
-                MergeTile(Navmesh.Volume, result.tileX, result.tileZ, vox);
-
-            results.Add(result);
+            var (mesh, volume, intermediates) = tiles[i];
+            if (mesh != null)
+                Navmesh.Mesh.AddTile(mesh, 0, 0);
+            if (Navmesh.Volume != null && volume != null)
+                MergeTile(Navmesh.Volume, i % NumTilesX, i / NumTilesX, volume);
+            if (intermediates != null)
+                results.Add(intermediates);
         }
-
         return results;
     }
 
@@ -174,8 +163,9 @@ public class NavmeshBuilder
     }
 
     // this can be called concurrently; returns intermediate data that can be discarded if not used
-    public (DtMeshData?, Voxelizer?, RcBuilderResult) BuildTile(int x, int z)
+    public (DtMeshData?, Voxelizer?, RcBuilderResult) BuildTile(int x, int z, CancellationToken cancel = default)
     {
+        cancel.ThrowIfCancellationRequested();
         var timer = Timer.Create();
 
         // 0. calculate tile bounds
@@ -199,6 +189,8 @@ public class NavmeshBuilder
         var rasterizer = new NavmeshRasterizer(shf, _walkableNormalThreshold, _walkableClimbVoxels, _walkableHeightVoxels, Settings.Filtering.HasFlag(NavmeshSettings.Filter.Interiors), vox, Telemetry);
         rasterizer.Rasterize(Scene, SceneExtractor.MeshType.FileMesh | SceneExtractor.MeshType.CylinderMesh | SceneExtractor.MeshType.AnalyticShape, true, true); // rasterize normal geometry
         rasterizer.Rasterize(Scene, SceneExtractor.MeshType.Terrain | SceneExtractor.MeshType.AnalyticPlane, false, true); // rasterize terrain and bounding planes
+
+        cancel.ThrowIfCancellationRequested();
 
         // 2. perform a bunch of postprocessing on a heightfield
         if (Settings.Filtering.HasFlag(NavmeshSettings.Filter.LowHangingObstacles))
@@ -252,6 +244,8 @@ public class NavmeshBuilder
         {
             RcRegions.BuildLayerRegions(Telemetry, chf, regionMinArea);
         }
+
+        cancel.ThrowIfCancellationRequested();
 
         // 6. build contours around regions, then simplify them to reduce vertex count
         // contour set is just a list of contours, each of which is (when projected to XZ plane) a simple non-convex polygon that belong to a single region with a single area id

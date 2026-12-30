@@ -19,6 +19,7 @@ public sealed class Plugin : IDalamudPlugin
     private AsyncMoveRequest _asyncMove;
     private DTRProvider _dtrProvider;
     private MainWindow _wndMain;
+    private DeprecationWindow _wndDeprecation;
     private IPCProvider _ipcProvider;
 
     public Plugin(IDalamudPluginInterface dalamud)
@@ -42,9 +43,11 @@ public sealed class Plugin : IDalamudPlugin
         _asyncMove = new(_navmeshManager, _followPath);
         _dtrProvider = new(_navmeshManager, _asyncMove, _followPath);
         _wndMain = new(_navmeshManager, _followPath, _asyncMove, _dtrProvider, dalamud.ConfigDirectory.FullName) { IsOpen = dalamud.IsDev };
+        _wndDeprecation = new(dalamud) { IsOpen = true };
         _ipcProvider = new(_navmeshManager, _followPath, _asyncMove, _wndMain, _dtrProvider);
 
         WindowSystem.AddWindow(_wndMain);
+        WindowSystem.AddWindow(_wndDeprecation);
         //_wndMain.IsOpen = true;
 
         dalamud.UiBuilder.Draw += Draw;
@@ -90,6 +93,7 @@ public sealed class Plugin : IDalamudPlugin
         WindowSystem.RemoveAllWindows();
 
         _ipcProvider.Dispose();
+        _wndDeprecation.Dispose();
         _wndMain.Dispose();
         _dtrProvider.Dispose();
         _asyncMove.Dispose();
